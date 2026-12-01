@@ -26,6 +26,10 @@ cron: 30 8 * * *
   IPDEEP_DRAW_KEEP_POINTS  默认 0，抽完至少留多少分不抽
   IPDEEP_DRAW_INTERVAL_SEC 默认 5，两次抽奖之间的等待秒数
   HEADLESS                 默认 true
+  多账号
+	1 号：IPDEEP_COOKIE（就是你现在这个，不用动）
+	2 号：IPDEEP_COOKIE_2（整段 Cookie，和 1 号一样的复制方法）
+	3 号：IPDEEP_COOKIE_3，以此类推，最多到 _10
 """
 # ⚠️ 前置条件（2026-12-01 实测）：签到前必须先关注 IPDeep 微信服务号，
 # 否则 SignIn 接口返回“请关注微信服务号后再进行签到”，浏览器里点也一样失败，
