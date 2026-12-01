@@ -14,7 +14,7 @@ cron: 30 8 * * *
   3. 不到 20 天、或积分不够 20 分时，只签到不抽奖。
   4. 签到部分和 ipdeep_checkin.py 完全一样（2026-12-01 已验证通过的那版）：
      Cookie 按原样写 domain=.ipdeep.cn，localStorage 写 access_token +
-     userInfo，原生 click 点签到，点完抓 el-message 提示气泡。
+     userInfo，原生 click 点签到，点完抓 el-message 提示气泡。。
      前置条件：先关注 IPDeep 微信服务号，否则服务端拦签到。
 
 环境变量：
@@ -993,6 +993,9 @@ if __name__ == "__main__":
         if idx < len(accounts):
             print(f"⏳ 间隔 {ACCOUNT_INTERVAL_SEC} 秒后跑下一个账号...")
             time.sleep(ACCOUNT_INTERVAL_SEC)
+    # 汇总通知的标题别用最后一个账号的名字：单账号显示该账号邮箱，
+    # 多账号显示“2个账号”这种，避免看着像只跑了一个号。
+    IPDEEP_USER = accounts[0][0] if len(accounts) == 1 else f"{len(accounts)}个账号"
     summary_msg = "🏅 签到+抽奖汇总\n" + "\n".join(summaries)
     print(summary_msg)
     if summaries and all(("成功" in s or "今日已签" in s) for s in summaries):
