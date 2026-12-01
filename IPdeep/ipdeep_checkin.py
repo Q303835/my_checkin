@@ -7,29 +7,25 @@ cron: 30 8 * * *
 
 逻辑：
   1. 每天先点 lucky-wheel 页的“立即签到”（+10 积分，第 3/7/13/20/30 天有额外奖励）
-  2. 累计签到天数达到 IPDEEP_DRAW_AFTER_DAYS（默认 20 天）后，才开始抽奖；
+  2. 累计签到天数达到 IPDEEP_DRAW_AFTER_DAYS（默认 6 天）后，才开始抽奖；
      抽奖前会先读“我的总积分”，每 20 积分抽 1 次，抽到只剩
      IPDEEP_DRAW_KEEP_POINTS（默认 0）为止，单次运行最多抽
      IPDEEP_DRAW_MAX_PER_RUN（默认 20）次。
-  3. 不到 20 天、或积分不够 20 分时，只签到不抽奖。
+  3. 不到 6 天、或积分不够 20 分时，只签到不抽奖。
   4. 签到部分和 ipdeep_checkin.py 完全一样（2026-12-01 已验证通过的那版）：
      Cookie 按原样写 domain=.ipdeep.cn，localStorage 写 access_token +
-     userInfo，原生 click 点签到，点完抓 el-message 提示气泡。。
+     userInfo，原生 click 点签到，点完抓 el-message 提示气泡。
      前置条件：先关注 IPDeep 微信服务号，否则服务端拦签到。
 
 环境变量：
   IPDEEP_COOKIE            必填，和签到版一样
   IPDEEP_TOKEN             可选，只填 JWT 本身
   IPDEEP_DRAW_ENABLED      默认 true，设 false 则只签到不抽奖
-  IPDEEP_DRAW_AFTER_DAYS   默认 20，累计签到天数满这个数才抽奖
+  IPDEEP_DRAW_AFTER_DAYS   默认 6，累计签到天数满这个数才抽奖
   IPDEEP_DRAW_MAX_PER_RUN  默认 20，单次运行最多抽几次
   IPDEEP_DRAW_KEEP_POINTS  默认 0，抽完至少留多少分不抽
   IPDEEP_DRAW_INTERVAL_SEC 默认 5，两次抽奖之间的等待秒数
   HEADLESS                 默认 true
-  多账号
-	1 号：IPDEEP_COOKIE（就是你现在这个，不用动）
-	2 号：IPDEEP_COOKIE_2（整段 Cookie，和 1 号一样的复制方法）
-	3 号：IPDEEP_COOKIE_3，以此类推，最多到 _10
 """
 # ⚠️ 前置条件（2026-12-01 实测）：签到前必须先关注 IPDeep 微信服务号，
 # 否则 SignIn 接口返回“请关注微信服务号后再进行签到”，浏览器里点也一样失败，
@@ -66,7 +62,7 @@ localstorage_env = os.environ.get("IPDEEP_LOCALSTORAGE")
 headless = os.environ.get("HEADLESS", "true").lower() == "true"
 
 DRAW_ENABLED = os.environ.get("IPDEEP_DRAW_ENABLED", "true").lower() == "true"
-DRAW_AFTER_DAYS = int(os.environ.get("IPDEEP_DRAW_AFTER_DAYS", "20") or 20)
+DRAW_AFTER_DAYS = int(os.environ.get("IPDEEP_DRAW_AFTER_DAYS", "6") or 6)
 DRAW_MAX_PER_RUN = int(os.environ.get("IPDEEP_DRAW_MAX_PER_RUN", "20") or 20)
 DRAW_KEEP_POINTS = int(os.environ.get("IPDEEP_DRAW_KEEP_POINTS", "0") or 0)
 DRAW_INTERVAL_SEC = int(os.environ.get("IPDEEP_DRAW_INTERVAL_SEC", "5") or 5)
@@ -95,11 +91,22 @@ def send_notification(title, content):
     full_title = f"IPDeep - [{IPDEEP_USER}] - {title}"
     print(f"📣 尝试发送通知: [{full_title}] {content}")
     try:
-        from notify import send
+        try:
+            from notify import send
+        except ImportError:
+            # 新面板上 notify.py 不在 Python 默认搜索路径里（它在 /ql/shell/notify.py），
+            # 直接 import 找不到。先把几个可能的位置加进 sys.path 再试一次。
+            # 旧面板能直接找到，是旧面板的路径配置不一样，脚本本身没区别。
+            import sys
+            for _p in ("/ql/shell", "/ql/data/shell", "/ql/scripts"):
+                if _p not in sys.path:
+                    sys.path.append(_p)
+            from notify import send
         send(full_title, content)
         print("✅ 青龙通知发送成功！")
     except ImportError:
-        print("⚠️ 未找到青龙 notify.py 模块，如果你在本地运行此脚本，该提示可忽略。")
+        print("⚠️ 未找到青龙 notify.py 模块（已试过 /ql/shell 等位置），"
+              "通知没发出去，但签到本身不受影响。")
     except Exception as e:
         print(f"❌ 发送通知时发生异常: {str(e)}")
 # ========================================================
@@ -113,11 +120,11 @@ def send_notification(title, content):
 # 也可以把多个账号写进同一个变量，用换行 / ### / & 分隔（Cookie 里本身没有
 # 这三种分隔符，userInfo 是 URL 编码过的，也不会含 &，拆分是安全的）。
 # 每个账号单独开一个浏览器跑，跑完就关，账号之间不串登录态；账号之间默认
-# 停 IPDEEP_ACCOUNT_INTERVAL_SEC（默认 10）秒。
+# 停 IPDEEP_ACCOUNT_INTERVAL_SEC（默认 15）秒。
 # 注意：每个账号都要自己关注 IPDeep 微信服务号，否则那个号签到会被拦。
 CURRENT_ACCOUNT_RAW = None  # 当前账号的 Cookie 原始串（循环时设置）
 CURRENT_TOKEN = ""          # 当前账号的 JWT（Token 方式提供时设置）
-ACCOUNT_INTERVAL_SEC = int(os.environ.get("IPDEEP_ACCOUNT_INTERVAL_SEC", "10") or 10)
+ACCOUNT_INTERVAL_SEC = int(os.environ.get("IPDEEP_ACCOUNT_INTERVAL_SEC", "15") or 15)
 
 
 def _split_multi(raw):
