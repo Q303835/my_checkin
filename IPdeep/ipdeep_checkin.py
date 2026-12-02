@@ -7,11 +7,11 @@ cron: 30 8 * * *
 
 逻辑：
   1. 每天先点 lucky-wheel 页的“立即签到”（+10 积分，第 3/7/13/20/30 天有额外奖励）
-  2. 累计签到天数达到 IPDEEP_DRAW_AFTER_DAYS（默认 6 天）后，才开始抽奖；
+  2. 累计签到天数达到 IPDEEP_DRAW_AFTER_DAYS（默认 5 天）后，才开始抽奖；
      抽奖前会先读“我的总积分”，每 20 积分抽 1 次，抽到只剩
      IPDEEP_DRAW_KEEP_POINTS（默认 0）为止，单次运行最多抽
      IPDEEP_DRAW_MAX_PER_RUN（默认 20）次。
-  3. 不到 6 天、或积分不够 20 分时，只签到不抽奖。
+  3. 不到 20 天、或积分不够 20 分时，只签到不抽奖。
   4. 签到部分和 ipdeep_checkin.py 完全一样（2026-12-01 已验证通过的那版）：
      Cookie 按原样写 domain=.ipdeep.cn，localStorage 写 access_token +
      userInfo，原生 click 点签到，点完抓 el-message 提示气泡。
@@ -21,7 +21,7 @@ cron: 30 8 * * *
   IPDEEP_COOKIE            必填，和签到版一样
   IPDEEP_TOKEN             可选，只填 JWT 本身
   IPDEEP_DRAW_ENABLED      默认 true，设 false 则只签到不抽奖
-  IPDEEP_DRAW_AFTER_DAYS   默认 6，累计签到天数满这个数才抽奖
+  IPDEEP_DRAW_AFTER_DAYS   默认 5，累计签到天数满这个数才抽奖
   IPDEEP_DRAW_MAX_PER_RUN  默认 20，单次运行最多抽几次
   IPDEEP_DRAW_KEEP_POINTS  默认 0，抽完至少留多少分不抽
   IPDEEP_DRAW_INTERVAL_SEC 默认 5，两次抽奖之间的等待秒数
@@ -62,7 +62,7 @@ localstorage_env = os.environ.get("IPDEEP_LOCALSTORAGE")
 headless = os.environ.get("HEADLESS", "true").lower() == "true"
 
 DRAW_ENABLED = os.environ.get("IPDEEP_DRAW_ENABLED", "true").lower() == "true"
-DRAW_AFTER_DAYS = int(os.environ.get("IPDEEP_DRAW_AFTER_DAYS", "6") or 6)
+DRAW_AFTER_DAYS = int(os.environ.get("IPDEEP_DRAW_AFTER_DAYS", "5") or 5)
 DRAW_MAX_PER_RUN = int(os.environ.get("IPDEEP_DRAW_MAX_PER_RUN", "20") or 20)
 DRAW_KEEP_POINTS = int(os.environ.get("IPDEEP_DRAW_KEEP_POINTS", "0") or 0)
 DRAW_INTERVAL_SEC = int(os.environ.get("IPDEEP_DRAW_INTERVAL_SEC", "5") or 5)
@@ -90,23 +90,67 @@ def send_notification(title, content):
     global IPDEEP_USER
     full_title = f"IPDeep - [{IPDEEP_USER}] - {title}"
     print(f"📣 尝试发送通知: [{full_title}] {content}")
+    send = None
     try:
+        from notify import send
+    except ImportError:
+        pass
+    if send is None:
+        # 直接 import 找不到：V2EX 在它那个面板上能直接找到，IPDeep 在这个
+        # 面板上找不到，说明两个任务跑的环境不一样（面板不同，或任务命令的
+        # 工作目录不同）。先试几个常见位置，再在 /ql 下面按深度搜一遍 notify.py。
+        import sys
+        import glob
+        _script_dir = os.path.dirname(os.path.abspath(__file__)) if '__file__' in globals() else ''
+        candidates = ["/ql/shell", "/ql/data/shell", "/ql/scripts",
+                      "/ql/data/scripts", "/ql/data", "/ql",
+                      _script_dir, os.getcwd()]
+        for _p in candidates:
+            if _p and os.path.isdir(_p) and _p not in sys.path:
+                sys.path.append(_p)
         try:
             from notify import send
         except ImportError:
-            # 新面板上 notify.py 不在 Python 默认搜索路径里（它在 /ql/shell/notify.py），
-            # 直接 import 找不到。先把几个可能的位置加进 sys.path 再试一次。
-            # 旧面板能直接找到，是旧面板的路径配置不一样，脚本本身没区别。
+            send = None
+    if send is None:
+        try:
             import sys
-            for _p in ("/ql/shell", "/ql/data/shell", "/ql/scripts"):
-                if _p not in sys.path:
-                    sys.path.append(_p)
-            from notify import send
+            import glob
+            found = []
+            for _pat in ("/ql/*/notify.py", "/ql/*/*/notify.py", "/ql/*/*/*/notify.py"):
+                found.extend(glob.glob(_pat))
+            for _f in found:
+                _d = os.path.dirname(_f)
+                if _d not in sys.path:
+                    sys.path.insert(0, _d)
+                try:
+                    from notify import send
+                    print(f"🔔 在 {_f} 找到 notify.py，已加载")
+                    break
+                except ImportError:
+                    send = None
+                    continue
+        except Exception:
+            pass
+    if send is None:
+        print("⚠️ 未找到青龙 notify.py 模块，通知没发出去，但签到本身不受影响。")
+        try:
+            import sys
+            print(f"🔎 诊断：工作目录={os.getcwd()}，脚本目录={_script_dir if '_script_dir' in dir() else ''}")
+            print(f"🔎 诊断：sys.path={sys.path}")
+            print(f"🔎 诊断：/ql/shell 存在={os.path.isdir('/ql/shell')}，"
+                  f"/ql/data/scripts 存在={os.path.isdir('/ql/data/scripts')}")
+        except Exception:
+            pass
+        return
+    try:
+        import notify as _notify
+        print(f"🔔 notify.py 位置: {_notify.__file__}")
+    except Exception:
+        pass
+    try:
         send(full_title, content)
         print("✅ 青龙通知发送成功！")
-    except ImportError:
-        print("⚠️ 未找到青龙 notify.py 模块（已试过 /ql/shell 等位置），"
-              "通知没发出去，但签到本身不受影响。")
     except Exception as e:
         print(f"❌ 发送通知时发生异常: {str(e)}")
 # ========================================================
@@ -120,11 +164,11 @@ def send_notification(title, content):
 # 也可以把多个账号写进同一个变量，用换行 / ### / & 分隔（Cookie 里本身没有
 # 这三种分隔符，userInfo 是 URL 编码过的，也不会含 &，拆分是安全的）。
 # 每个账号单独开一个浏览器跑，跑完就关，账号之间不串登录态；账号之间默认
-# 停 IPDEEP_ACCOUNT_INTERVAL_SEC（默认 15）秒。
+# 停 IPDEEP_ACCOUNT_INTERVAL_SEC（默认 10）秒。
 # 注意：每个账号都要自己关注 IPDeep 微信服务号，否则那个号签到会被拦。
 CURRENT_ACCOUNT_RAW = None  # 当前账号的 Cookie 原始串（循环时设置）
 CURRENT_TOKEN = ""          # 当前账号的 JWT（Token 方式提供时设置）
-ACCOUNT_INTERVAL_SEC = int(os.environ.get("IPDEEP_ACCOUNT_INTERVAL_SEC", "15") or 15)
+ACCOUNT_INTERVAL_SEC = int(os.environ.get("IPDEEP_ACCOUNT_INTERVAL_SEC", "10") or 10)
 
 
 def _split_multi(raw):
@@ -863,7 +907,7 @@ def extract_prize_text(driver):
 
 
 def do_draws(driver):
-    """满 20 天后消耗积分抽奖。不到天数 / 积分不够时直接跳过，不报错。"""
+    """累计天数达到 DRAW_AFTER_DAYS（默认 5 天）后消耗积分抽奖。不到天数 / 积分不够时直接跳过，不报错。"""
     if not DRAW_ENABLED:
         print("⏭️ 抽奖已关闭（IPDEEP_DRAW_ENABLED=false），只签到不抽奖")
         TASK_STATUS["draw"] = "已关闭"
@@ -985,12 +1029,43 @@ if __name__ == "__main__":
         TASK_STATUS["draw"] = "未执行"
         TASK_STATUS["draw_count"] = 0
         TASK_STATUS["prizes"] = []
+        # Cookie 过期预检：Token 的过期时间就写在 JWT 自己的 exp 里，
+        # 不用等浏览器跑完才发现。过期了直接跳过，不开浏览器，
+        # 汇总里写明“Cookie 已过期”，通知标题会变成“任务出现异常”。
+        _tok = ""
+        try:
+            _parsed = parse_cookie_env()
+            _tok = (_parsed.get('accessCookieToken') or CURRENT_TOKEN or "").strip()
+        except Exception:
+            _tok = (CURRENT_TOKEN or "").strip()
+        _exp = jwt_exp(_tok) if _tok else None
+        _expired = False
+        if _exp:
+            import datetime as _dt
+            _now = int(time.time())
+            _exp_str = _dt.datetime.fromtimestamp(_exp).strftime('%Y-%m-%d %H:%M')
+            if _exp <= _now:
+                _past = _now - _exp
+                _past_str = f"{_past // 86400} 天" if _past >= 86400 else f"{_past // 3600} 小时"
+                print(f"❌ 账号 {label} 的 Token 已过期（到期 {_exp_str}，已过期 {_past_str}），"
+                      "跳过浏览器，请重新复制 Cookie 到青龙环境变量")
+                TASK_STATUS["sign"] = "Cookie 已过期"
+                summaries.append(f"{label}：签到 Cookie 已过期（Token 到期 {_exp_str}，已过期 {_past_str}），请重新复制 Cookie")
+                _expired = True
+            elif _exp - _now < 24 * 3600:
+                _left = (_exp - _now) // 3600
+                print(f"⚠️ 账号 {label} 的 Token 将在 {_left} 小时后过期（到期 {_exp_str}），记得及时更新 Cookie")
+        if _expired:
+            if idx < len(accounts):
+                print(f"⏳ 间隔 {ACCOUNT_INTERVAL_SEC} 秒后跑下一个账号...")
+                time.sleep(ACCOUNT_INTERVAL_SEC)
+            continue
         print(f"\n========== 账号 {idx}/{len(accounts)}：{label} ==========")
         driver = setup_driver_and_cookies()
         if driver:
             # 1. 每天先签到
             click_sign_button(driver)
-            # 2. 满 20 天后，再消耗积分抽奖（不到天数/积分不够会自动跳过）
+            # 2. 累计天数满设置的天数后，再消耗积分抽奖（不到天数/积分不够会自动跳过）
             do_draws(driver)
             print("👋 正在关闭浏览器，释放系统内存...")
             driver.quit()
