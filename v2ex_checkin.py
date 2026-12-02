@@ -9,197 +9,247 @@ import os
 import re
 import time
 import traceback
-import undetected_chromedriver as uc
-from selenium.webdriver.common.by import By
-from selenium.webdriver.support.ui import WebDriverWait
-from selenium.webdriver.support import expected_conditions as EC
+from datetime import date, datetime
 
-# 全局变量，用来存储抓取到的用户名
-V2EX_USER = "未知用户"
+import requests
 
-# ==================== 青龙通知模块引入 ====================
+# ==================== 青龙通知 ====================
 def send_notification(title, content):
-    """
-    调用青龙面板自带的通知系统
-    """
-    global V2EX_USER
-    full_title = f"V2EX - [{V2EX_USER}] - {title}"
-    print(f"📣 尝试发送通知: [{full_title}] {content}")
+    """调用青龙自带通知，失败只打印，不中断主流程"""
+    print(f"📣 通知: [{title}] {content}")
     try:
         from notify import send
-        send(full_title, content)
-        print("✅ 青龙通知发送成功！")
+        send(title, content)
     except ImportError:
-        print("⚠️ 未找到青龙 notify.py 模块，如果你在本地运行此脚本，该提示可忽略。")
+        print("⚠️ 未找到青龙 notify.py（本地运行可忽略）")
     except Exception as e:
-        print(f"❌ 发送通知时发生异常: {str(e)}")
-# ========================================================
+        print(f"❌ 通知发送异常: {e}")
 
-# 从环境变量中读取 Cookie
-cookie_env = os.environ.get("V2EX_COOKIE") or os.environ.get("cookie")
-# 是否使用无头模式，青龙面板中务必保持为 True
-headless = os.environ.get("HEADLESS", "true").lower() == "true"
 
-def setup_driver_and_cookies():
+# ==================== Cookie 解析 ====================
+def parse_cookie_string(raw):
     """
-    初始化无头浏览器并注入 V2EX Cookie
+    把浏览器复制的整段 Cookie 字符串解析成 dict。
+    关键修复：PB3_SESSION 的值是带引号的 "2|xxx..."，里面可能含 = 和特殊字符，
+    不能用简单的 split('=') 乱切；按 ; 分隔、按第一个 = 切分，并去掉首尾引号。
+    """
+    cookies = {}
+    if not raw:
+        return cookies
+    # 兼容换行 / ### 分隔的多账号写在一个变量里的情况由外层拆分，这里只处理单账号
+    for part in raw.strip().split(";"):
+        part = part.strip()
+        if not part or "=" not in part:
+            continue
+        name, value = part.split("=", 1)
+        name, value = name.strip(), value.strip()
+        # 去掉 PB3_SESSION="..." 外层引号，requests 会自己处理
+        if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+            value = value[1:-1]
+        if name:
+            cookies[name] = value
+    return cookies
+
+
+def get_cookie_list():
+    """
+    支持多账号，和你 ipdeep 的用法一致：
+      V2EX_COOKIE, V2EX_COOKIE_2 ... V2EX_COOKIE_10
+    也支持单个变量里用换行 / ### / && 隔开写多个账号。
+    返回 [(序号, cookie_dict), ...]
+    """
+    accounts = []
+    for i in range(1, 11):
+        key = "V2EX_COOKIE" if i == 1 else f"V2EX_COOKIE_{i}"
+        raw = os.environ.get(key) or (os.environ.get("cookie") if i == 1 else None)
+        if not raw or not raw.strip():
+            continue
+        # 一个变量里塞了多个账号
+        chunks = re.split(r"\n+|###|&&", raw)
+        for chunk in chunks:
+            chunk = chunk.strip()
+            if not chunk:
+                continue
+            d = parse_cookie_string(chunk)
+            # V2EX 登录态核心是 PB3_SESSION，没有它一定签不上，直接报出来
+            if "PB3_SESSION" not in d:
+                print(f"⚠️ 账号 {len(accounts)+1} 的 Cookie 里没有 PB3_SESSION，"
+                      f"只有 {list(d.keys())}，很可能只复制了部分 Cookie，登录会失败")
+            accounts.append(d)
+    return accounts
+
+
+# ==================== 单账号签到 ====================
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                  "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+    "Referer": "https://www.v2ex.com/",
+    "Sec-Fetch-Dest": "document",
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Site": "same-origin",
+    "Upgrade-Insecure-Requests": "1",
+}
+
+DAILY_URL = "https://www.v2ex.com/mission/daily"
+BALANCE_URL = "https://www.v2ex.com/balance"
+
+
+def get_username(html):
+    m = re.search(r'href="/member/([A-Za-z0-9_\-]+)"', html)
+    return m.group(1) if m else "未知用户"
+
+
+def extract_once(html):
+    """优先匹配 redeem 专用的 once，页面上其他 once（如登出）不能用"""
+    m = re.search(r"/mission/daily/redeem\?once=(\d+)", html)
+    if m:
+        return m.group(1)
+    # 兜底：onclick="location.href = '/mission/daily/redeem?once=12345';"
+    m = re.search(r"redeem\?once=(\d+)", html)
+    return m.group(1) if m else ""
+
+
+def extract_streak(html):
+    m = re.search(r"连续登录\s*(\d+)\s*天", html)
+    return m.group(1) if m else ""
+
+
+def verify_by_balance(session):
+    """
+    以 /balance 为准验证今天是否真的签到成功。
+    返回 (是否成功, 描述)。这是原脚本最缺的一步：原脚本只看 redeem 链接
+    消没消失，链接消失 ≠ 铜币到账。
     """
     try:
-        if not cookie_env:
-            msg = "❌ 未找到 V2EX_COOKIE 环境变量配置"
-            print(msg)
-            send_notification("配置错误", msg)
-            return None
-            
-        print("🌐 开始初始化浏览器...")
-        options = uc.ChromeOptions()
-        options.add_argument('--no-sandbox')
-        options.add_argument('--disable-dev-shm-usage')
-        
-        if headless:
-            print("👁️ 启用无头模式...")
-            options.add_argument('--headless')
-            options.add_argument('--disable-blink-features=AutomationControlled')
-            options.add_argument('--disable-gpu')
-            options.add_argument('--window-size=1920,1080')
-            options.add_argument('--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36')
-        
-        print("🚀 正在启动 Chrome...")
-        driver = uc.Chrome(
-            options=options,
-            driver_executable_path='/usr/bin/chromedriver',
-            browser_executable_path='/usr/bin/chromium-browser'
-        )
-        
-        if headless:
-            driver.execute_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
-            driver.set_window_size(1920, 1080)
-        
-        print("✅ Chrome 启动成功！")
-        print("🔑 正在注入 Cookie...")
-        
-        driver.get('https://www.v2ex.com/robots.txt')
-        time.sleep(3)
-        
-        single_cookie = cookie_env.split('\n')[0].strip()
-        
-        for cookie_item in single_cookie.split(';'):
-            if '=' in cookie_item:
-                try:
-                    name, value = cookie_item.strip().split('=', 1)
-                    driver.add_cookie({
-                        'name': name, 
-                        'value': value, 
-                        'domain': '.v2ex.com',
-                        'path': '/'
-                    })
-                except Exception as e:
-                    print(f"⚠️ 设置单条 cookie 出错: {str(e)}")
-                    continue
-        
-        print("🔄 刷新页面使登录态生效...")
-        driver.get('https://www.v2ex.com/')
-        time.sleep(4) 
-        
-        return driver
-        
+        r = session.get(BALANCE_URL, headers=HEADERS, timeout=15)
+        html = r.text
+        # 例：2026-12-02 07:00:11 +08:00 ... 5 的每日登录奖励 12 铜币
+        bonus = re.search(r"(\d+)\s*的每日登录奖励\s*(\d+)\s*铜币", html)
+        dates = re.findall(r"(\d{4}-\d{2}-\d{2})\s+\d{2}:\d{2}:\d{2}", html)
+        today = date.today().isoformat()
+        if bonus and dates and dates[0] == today:
+            return True, f"第 {bonus.group(1)} 天签到，+{bonus.group(2)} 铜币"
+        if "每日登录奖励" in html and dates and dates[0] == today:
+            return True, f"今日已签到（{dates[0]}）"
+        # 余额页解析失败时，退回看任务页是否显示已领取
+        r2 = session.get(DAILY_URL, headers=HEADERS, timeout=15)
+        if "每日登录奖励已领取" in r2.text:
+            streak = extract_streak(r2.text)
+            return True, f"今日已签到" + (f"，已连续 {streak} 天" if streak else "")
+        return False, f"余额页未确认到今日奖励（今天 {today}，余额页最新日期 {dates[0] if dates else '未找到'}）"
     except Exception as e:
-        print(f"💥 设置浏览器和 Cookie 时出错: {str(e)}")
-        traceback.print_exc()
-        send_notification("环境异常", f"环境初始化出错: {str(e)}")
-        return None
+        return False, f"验证余额页异常: {e}"
 
-def click_v2ex_sign(driver):
-    """
-    定位签到参数并模拟请求
-    """
-    global V2EX_USER  
-    try:
-        print("📂 正在跳转至 V2EX 签到任务中心...")
-        driver.get('https://www.v2ex.com/mission/daily')
-        time.sleep(5)
-        
-        current_html = driver.page_source
-        
-        # 尝试获取用户名
-        match = re.search(r'href="/member/([a-zA-Z0-9_\-]+)"', current_html)
-        if match:
-            V2EX_USER = match.group(1)
-            print(f"👤 成功锁定当前登录用户: {V2EX_USER}")
-        
-        if '需要先登录' in current_html or 'Sign in' in current_html:
-            msg = "❌ 签到失败：检测到未登录状态！说明 Cookie 注入未成功或已失效。"
-            print(msg)
-            try:
-                driver.save_screenshot('v2ex_login_failed.png')
-            except:
-                pass
-            send_notification("签到失败", msg)
-            return False
-            
-        print("🔍 开始查找签到参数...")
-        
-        # 【核心修改点】直接提取 redeem 链接进行 Get 请求，取代不稳定的 DOM 匹配和模拟点击。
-        # V2EX 的签到动作本质上就是访问类似 /mission/daily/redeem?once=41530 这样的链接
-        redeem_match = re.search(r'/mission/daily/redeem\?once=\d+', current_html)
-        
-        if redeem_match:
-            redeem_url = "https://www.v2ex.com" + redeem_match.group(0)
-            print(f"🎯 成功提取到签到链接: {redeem_url}")
-            
-            print("🚀 正在直接请求签到动作...")
-            # 直接 GET 该 URL 完成签到，无视任何页面的遮挡
-            driver.get(redeem_url)
-            time.sleep(5)
-            
-            # 验证签到后状态
-            result_html = driver.page_source
-            check_redeem = re.search(r'/mission/daily/redeem\?once=\d+', result_html)
-            
-            # 如果请求跳转后，原页面中的 redeem 链接已经不存在，代表被消耗掉了，即签到成功
-            if not check_redeem:
-                msg = "🏆 🏆 恭喜你！V2EX 模拟签到成功通关！"
-                print(msg)
-                send_notification("签到成功", msg)
-                return True
-            else:
-                msg = "⚠️ 警告：已请求签到链接，但页面似乎未成功刷新状态。"
-                print(msg)
-                send_notification("签到状态未知", msg)
-                return False
-        else:
-            # 如果没有找到 redeem 链接，说明不需要（或不能）签到。
-            # 这里加入了截图中的关键标识“领取今日的登录奖励”来进行兜底判断，确保不会误判。
-            if '领取今日的登录奖励' in current_html:
-                msg = "❌ 签到失败：页面侧边栏显示未签到，但脚本无法提取到 once 参数。可能是 V2EX 更新了验证机制。"
-                print(msg)
-                send_notification("签到异常", msg)
-                return False
-            else:
-                # 既没有 redeem 链接，侧边栏也没有“领取今日的登录奖励”，这才是真正的已签到
-                msg = "🎉 提示：今天已经签到过啦，无需重复操作！！！"
-                print(msg)
-                send_notification("每日签到", msg)
-                return True
 
-    except Exception as e:
-        msg = f"💥 签到流程中发生异常: {str(e)}"
-        print(msg)
+def checkin_one(cookies, idx):
+    session = requests.Session()
+    session.cookies.update(cookies)
+    session.headers.update(HEADERS)
+    username = "未知用户"
+
+    for attempt in range(1, 4):
         try:
-            driver.save_screenshot('v2ex_exception.png')
-        except:
-            pass
-        traceback.print_exc()
-        send_notification("签到异常", msg)
-        return False
+            print(f"\n--- 账号 {idx} 第 {attempt} 次尝试 ---")
+            r = session.get(DAILY_URL, headers=HEADERS, timeout=15)
+            print(f"GET /mission/daily -> {r.status_code}，{len(r.text)} 字节")
+            html = r.text
 
+            if r.status_code in (403, 429):
+                return False, username, f"被 V2EX 限流/拦截（HTTP {r.status_code}），等一会再跑，不要连续重试"
+
+            if "你要查看的页面需要先登录" in html or "Sign in" in html and "/member/" not in html:
+                return False, username, "登录失败：Cookie 已失效或不完整，请重新复制 Cookie（见下方说明）"
+
+            username = get_username(html)
+            print(f"👤 当前用户: {username}")
+
+            # 已签到
+            if "每日登录奖励已领取" in html:
+                streak = extract_streak(html)
+                ok, detail = verify_by_balance(session)
+                msg = f"今日已签到" + (f"，已连续 {streak} 天" if streak else "") + (f"，{detail}" if ok else "")
+                return True, username, msg
+
+            once = extract_once(html)
+            if not once:
+                # 页面上既没有领取按钮也没有已领取，可能是文案变了，打印关键片段方便定位
+                snippet = re.sub(r"\s+", " ", html)
+                print(f"⚠️ 未找到 once，页面片段: {snippet[snippet.find('mission'):snippet.find('mission')+300]}")
+                if "领取今日的登录奖励" in html or "领取" in html and "铜币" in html:
+                    return False, username, "页面显示可领取但提取不到 once 参数，V2EX 可能改了页面结构，把日志发我看"
+                return False, username, "未找到签到按钮且未显示已领取，可能是 Cookie 失效或页面结构变了"
+
+            print(f"🎯 拿到 once，请求领取...")
+            r2 = session.get(f"https://www.v2ex.com/mission/daily/redeem?once={once}",
+                             headers={**HEADERS, "Referer": DAILY_URL}, timeout=15)
+            print(f"GET /redeem -> {r2.status_code}，{len(r2.text)} 字节")
+
+            # V2EX 老坑：第一次 redeem 常返回“请重新点击一次以领取每日登录奖励”，
+            # 必须用新的 once 再请求一次才真正到账。原脚本只请求一次就判失败/成功。
+            if "请重新点击一次" in r2.text:
+                print("⚠️ V2EX 要求重新点击一次，重新取 once 再领...")
+                time.sleep(2)
+                r3 = session.get(DAILY_URL, headers=HEADERS, timeout=15)
+                once2 = extract_once(r3.text)
+                if once2 and once2 != once:
+                    session.get(f"https://www.v2ex.com/mission/daily/redeem?once={once2}",
+                                headers={**HEADERS, "Referer": DAILY_URL}, timeout=15)
+                    time.sleep(1)
+                elif "每日登录奖励已领取" in r3.text:
+                    pass
+                else:
+                    print("⚠️ 第二次仍未拿到新 once，继续用余额页验证")
+
+            ok, detail = verify_by_balance(session)
+            if ok:
+                return True, username, f"签到成功，{detail}"
+            # 余额页没确认，可能是 V2EX 延迟，再等 3 秒复核一次
+            time.sleep(3)
+            ok, detail = verify_by_balance(session)
+            if ok:
+                return True, username, f"签到成功，{detail}"
+            if attempt < 3:
+                print(f"⚠️ 第 {attempt} 次未确认到账，3 秒后重试...")
+                time.sleep(3)
+                continue
+            return False, username, f"已请求领取但余额页未确认到账：{detail}"
+
+        except requests.RequestException as e:
+            print(f"⚠️ 网络异常: {e}")
+            if attempt < 3:
+                time.sleep(5)
+                continue
+            return False, username, f"网络异常: {e}"
+        except Exception:
+            traceback.print_exc()
+            return False, username, "脚本内部异常，见日志"
+
+    return False, username, "重试 3 次仍未成功"
+
+
+# ==================== 主流程 ====================
 if __name__ == "__main__":
-    print("---------- V2EX 模拟点击签到任务开始 ----------")
-    driver = setup_driver_and_cookies()
-    if driver:
-        click_v2ex_sign(driver)
-        print("👋 正在关闭浏览器，释放系统内存...")
-        driver.quit()
+    print("---------- V2EX 每日签到开始 ----------")
+    accounts = get_cookie_list()
+    if not accounts:
+        msg = "❌ 未找到 V2EX_COOKIE 环境变量。请在青龙 环境变量 里新建 V2EX_COOKIE，值为浏览器复制的整段 Cookie（必须含 PB3_SESSION）"
+        print(msg)
+        send_notification("V2EX 配置错误", msg)
     else:
-        print("❌ 浏览器运行环境初始化失败。")
-    print("---------- V2EX 模拟点击签到任务结束 ----------")
+        print(f"共 {len(accounts)} 个账号")
+        results = []
+        for i, cookies in enumerate(accounts, 1):
+            ok, username, detail = checkin_one(cookies, i)
+            status = "✅" if ok else "❌"
+            line = f"{status} 账号{i} [{username}] {detail}"
+            print(line)
+            results.append(line)
+            if i < len(accounts):
+                time.sleep(10)
+        summary = "\n".join(results)
+        # 汇总只发一条通知，避免多账号刷屏
+        title = "签到成功" if all("✅" in r for r in results) else ("签到失败" if all("❌" in r for r in results) else "签到部分成功")
+        send_notification(f"V2EX {title}", summary)
+    print("---------- V2EX 每日签到结束 ----------")
