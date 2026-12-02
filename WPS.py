@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
+任务名称
+name: WPS每日签到
+定时规则
+cron: 0 8 * * *
+
 1、安装python依赖loguru
 2、抓https://account.wps.cn/p/auth/check 抓取请求头中的 cookie 字段
 确保包含 uid 和 act_csrf_token 等关键字段
