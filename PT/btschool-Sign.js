@@ -1,8 +1,11 @@
 #!/usr/bin/env node
 /**
- * @name BTSCHOOL每日签到
- * @cron 30 7 * * *
+ * 任务名称
+ * name: BTschool每日签到
+ * 定时规则
+ * cron: 3 7 * * *
  */
+
 
 const fs = require("node:fs"); 
 const path = require("node:path"); 
@@ -274,8 +277,8 @@ async function runOne(cookie, index) {
       status: "sign_success", 
       message:
         gained !== null
-          ? `${accountName}：签到成功，魔力 +${gained}，当前 ${formatBonus(finalHome.bonus)}` 
-          : `${accountName}：签到成功`, 
+          ? `${accountName}：✅签到成功，魔力 +${gained}，当前 ${formatBonus(finalHome.bonus)}` 
+          : `${accountName}：✅签到成功`, 
     };
   }
 
@@ -312,7 +315,7 @@ function buildNotificationContent(results) {
   const failCount = results.filter((item) => item.status === "failed").length; 
   const lines = [
     `时间：${formatTimestamp()}`, 
-    `统计：共 ${results.length} 个账号，签到成功 ${successCount} 个，今日已签 ${alreadyCount} 个，失败 ${failCount} 个`, 
+    `统计：共 ${results.length} 个账号，签到✅成功 ${successCount} 个，今日已签 ${alreadyCount} 个，❌失败 ${failCount} 个`, 
     "", 
     "详情：", 
     ...results.map((item, index) => `${index + 1}. ${item.message}`), 
