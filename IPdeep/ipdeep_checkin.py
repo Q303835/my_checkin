@@ -7,11 +7,7 @@ cron: 30 8 * * *
 
 逻辑：
   1. 每天先点 lucky-wheel 页的“立即签到”（+10 积分，第 3/7/13/20/30 天有额外奖励）
-<<<<<<< HEAD
-  2. 累计签到天数达到 IPDEEP_DRAW_AFTER_DAYS（默认 20 天）后，才开始抽奖；
-=======
   2. 累计签到天数达到 IPDEEP_DRAW_AFTER_DAYS（默认 5 天）后，才开始抽奖；
->>>>>>> 242d21114440a7ccd1656a8e113bb78f3880f404
      抽奖前会先读“我的总积分”，每 20 积分抽 1 次，抽到只剩
      IPDEEP_DRAW_KEEP_POINTS（默认 0）为止，单次运行最多抽
      IPDEEP_DRAW_MAX_PER_RUN（默认 20）次。
@@ -25,11 +21,7 @@ cron: 30 8 * * *
   IPDEEP_COOKIE            必填，和签到版一样
   IPDEEP_TOKEN             可选，只填 JWT 本身
   IPDEEP_DRAW_ENABLED      默认 true，设 false 则只签到不抽奖
-<<<<<<< HEAD
-  IPDEEP_DRAW_AFTER_DAYS   默认 20，累计签到天数满这个数才抽奖
-=======
   IPDEEP_DRAW_AFTER_DAYS   默认 5，累计签到天数满这个数才抽奖
->>>>>>> 242d21114440a7ccd1656a8e113bb78f3880f404
   IPDEEP_DRAW_MAX_PER_RUN  默认 20，单次运行最多抽几次
   IPDEEP_DRAW_KEEP_POINTS  默认 0，抽完至少留多少分不抽
   IPDEEP_DRAW_INTERVAL_SEC 默认 5，两次抽奖之间的等待秒数
@@ -70,11 +62,7 @@ localstorage_env = os.environ.get("IPDEEP_LOCALSTORAGE")
 headless = os.environ.get("HEADLESS", "true").lower() == "true"
 
 DRAW_ENABLED = os.environ.get("IPDEEP_DRAW_ENABLED", "true").lower() == "true"
-<<<<<<< HEAD
-DRAW_AFTER_DAYS = int(os.environ.get("IPDEEP_DRAW_AFTER_DAYS", "20") or 20)
-=======
 DRAW_AFTER_DAYS = int(os.environ.get("IPDEEP_DRAW_AFTER_DAYS", "5") or 5)
->>>>>>> 242d21114440a7ccd1656a8e113bb78f3880f404
 DRAW_MAX_PER_RUN = int(os.environ.get("IPDEEP_DRAW_MAX_PER_RUN", "20") or 20)
 DRAW_KEEP_POINTS = int(os.environ.get("IPDEEP_DRAW_KEEP_POINTS", "0") or 0)
 DRAW_INTERVAL_SEC = int(os.environ.get("IPDEEP_DRAW_INTERVAL_SEC", "5") or 5)
