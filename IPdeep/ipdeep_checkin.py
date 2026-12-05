@@ -7,8 +7,7 @@ cron: 10 8 * * *
 
 逻辑：
   1. 每天先点 lucky-wheel 页的“立即签到”（+10 积分，第 3/7/13/20/30 天有额外奖励）
-  2. 累计签到天数达到 IPDEEP_DRAW_AFTER_DAYS（默认 5 天）后，每满
-     IPDEEP_DRAW_EVERY_DAYS（默认 10 天）抽一次：第 10/20/30 天抽奖，
+  2. 每满 IPDEEP_DRAW_EVERY_DAYS（默认 10 天）抽一次：第 10/20/30 天抽奖，
      其他天只签到不抽奖，一个月大约抽 3 次；
      抽奖前会先读“我的总积分”，每 20 积分抽 1 次，抽到只剩
      IPDEEP_DRAW_KEEP_POINTS（默认 0）为止，单次运行最多抽
@@ -23,7 +22,6 @@ cron: 10 8 * * *
   IPDEEP_COOKIE            必填，和签到版一样
   IPDEEP_TOKEN             可选，只填 JWT 本身
   IPDEEP_DRAW_ENABLED      默认 true，设 false 则只签到不抽奖
-  IPDEEP_DRAW_AFTER_DAYS   默认 5，累计签到天数满这个数才抽奖
   IPDEEP_DRAW_EVERY_DAYS   默认 10，每签到这个天数抽一次（第 10/20/30 天）
   IPDEEP_DRAW_MAX_PER_RUN  默认 20，单次运行最多抽几次
   IPDEEP_DRAW_KEEP_POINTS  默认 0，抽完至少留多少分不抽
@@ -66,7 +64,6 @@ localstorage_env = os.environ.get("IPDEEP_LOCALSTORAGE")
 headless = os.environ.get("HEADLESS", "true").lower() == "true"
 
 DRAW_ENABLED = os.environ.get("IPDEEP_DRAW_ENABLED", "true").lower() == "true"
-DRAW_AFTER_DAYS = int(os.environ.get("IPDEEP_DRAW_AFTER_DAYS", "5") or 5)
 DRAW_EVERY_DAYS = int(os.environ.get("IPDEEP_DRAW_EVERY_DAYS", "10") or 10)
 DRAW_MAX_PER_RUN = int(os.environ.get("IPDEEP_DRAW_MAX_PER_RUN", "20") or 20)
 DRAW_KEEP_POINTS = int(os.environ.get("IPDEEP_DRAW_KEEP_POINTS", "0") or 0)
@@ -494,11 +491,22 @@ def setup_driver_and_cookies():
             options.add_argument('--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36')
 
         print("🚀 正在启动 Chrome...")
-        driver = uc.Chrome(
-            options=options,
-            driver_executable_path='/usr/bin/chromedriver',
-            browser_executable_path='/usr/bin/chromium-browser'
-        )
+        # 青龙容器里一般有 /usr/bin/chromedriver 和 chromium-browser；但容器
+        # 重建/更新后手动装的东西会丢（2026-12-05 09:40 那次就是驱动没了，
+        # uc 的 patcher 在 open('/usr/bin/chromedriver') 那步直接报
+        # FileNotFoundError，整个任务起不来）。先检查路径在不在，不在就改走
+        # uc 自动下载驱动；如果连 chromium-browser 也没了，就得在容器里重装
+        # chromium（依赖管理里加 Linux 依赖 chromium、chromium-chromedriver）。
+        import os
+        if os.path.exists('/usr/bin/chromedriver') and os.path.exists('/usr/bin/chromium-browser'):
+            driver = uc.Chrome(
+                options=options,
+                driver_executable_path='/usr/bin/chromedriver',
+                browser_executable_path='/usr/bin/chromium-browser'
+            )
+        else:
+            print("⚠️ /usr/bin/chromedriver 或 chromium-browser 不存在，改用 uc 自动下载驱动")
+            driver = uc.Chrome(options=options)
 
         if headless:
             driver.execute_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
@@ -972,7 +980,7 @@ def close_result_dialog(driver):
 
 
 def do_draws(driver):
-    """累计天数达到 DRAW_AFTER_DAYS（默认 5 天）后消耗积分抽奖。不到天数 / 积分不够时直接跳过，不报错。"""
+    """每满 DRAW_EVERY_DAYS（默认 10 天）消耗积分抽奖。不到抽奖日 / 积分不够时直接跳过，不报错。"""
     if not DRAW_ENABLED:
         print("⏭️ 抽奖已关闭（IPDEEP_DRAW_ENABLED=false），只签到不抽奖")
         TASK_STATUS["draw"] = "已关闭"
@@ -996,12 +1004,6 @@ def do_draws(driver):
     if points is None:
         print("⚠️ 读不到总积分，本次跳过抽奖（只签到）")
         TASK_STATUS["draw"] = "跳过（积分未知）"
-        return
-
-    if days < DRAW_AFTER_DAYS:
-        print(f"⏭️ 累计签到 {days} 天，未满 {DRAW_AFTER_DAYS} 天，本次只签到不抽奖"
-              f"（还差 {DRAW_AFTER_DAYS - days} 天，当前 {points} 分）")
-        TASK_STATUS["draw"] = f"未满{DRAW_AFTER_DAYS}天，跳过"
         return
 
     # 2026-12-05 改：抽奖改成每 10 天一次（第 10/20/30 天），不是每天都抽。
@@ -1096,7 +1098,7 @@ def do_draws(driver):
 
 if __name__ == "__main__":
     print("---------- IPDeep 签到+抽奖任务开始 ----------")
-    print(f"抽奖配置：开启={DRAW_ENABLED}，满 {DRAW_AFTER_DAYS} 天才抽，"
+    print(f"抽奖配置：开启={DRAW_ENABLED}，"
           f"每 {DRAW_EVERY_DAYS} 天抽一次（第 10/20/30 天），"
           f"单次最多 {DRAW_MAX_PER_RUN} 次，保留 {DRAW_KEEP_POINTS} 分，"
           f"抽奖间隔 {DRAW_INTERVAL_SEC} 秒（+随机 0-5 秒）")
