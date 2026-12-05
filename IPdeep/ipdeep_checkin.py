@@ -3,15 +3,17 @@
 任务名称
 name: IPDeep签到+抽奖
 定时规则
-cron: 12 8 * * *
+cron: 10 8 * * *
 
 逻辑：
   1. 每天先点 lucky-wheel 页的“立即签到”（+10 积分，第 3/7/13/20/30 天有额外奖励）
-  2. 累计签到天数达到 IPDEEP_DRAW_AFTER_DAYS（默认 5 天）后，才开始抽奖；
+  2. 累计签到天数达到 IPDEEP_DRAW_AFTER_DAYS（默认 5 天）后，每满
+     IPDEEP_DRAW_EVERY_DAYS（默认 10 天）抽一次：第 10/20/30 天抽奖，
+     其他天只签到不抽奖，一个月大约抽 3 次；
      抽奖前会先读“我的总积分”，每 20 积分抽 1 次，抽到只剩
      IPDEEP_DRAW_KEEP_POINTS（默认 0）为止，单次运行最多抽
      IPDEEP_DRAW_MAX_PER_RUN（默认 20）次。
-  3. 不到 20 天、或积分不够 20 分时，只签到不抽奖。
+  3. 不到抽奖日、或积分不够 20 分时，只签到不抽奖。
   4. 签到部分和 ipdeep_checkin.py 完全一样（2026-12-01 已验证通过的那版）：
      Cookie 按原样写 domain=.ipdeep.cn，localStorage 写 access_token +
      userInfo，原生 click 点签到，点完抓 el-message 提示气泡。
@@ -22,9 +24,10 @@ cron: 12 8 * * *
   IPDEEP_TOKEN             可选，只填 JWT 本身
   IPDEEP_DRAW_ENABLED      默认 true，设 false 则只签到不抽奖
   IPDEEP_DRAW_AFTER_DAYS   默认 5，累计签到天数满这个数才抽奖
+  IPDEEP_DRAW_EVERY_DAYS   默认 10，每签到这个天数抽一次（第 10/20/30 天）
   IPDEEP_DRAW_MAX_PER_RUN  默认 20，单次运行最多抽几次
   IPDEEP_DRAW_KEEP_POINTS  默认 0，抽完至少留多少分不抽
-  IPDEEP_DRAW_INTERVAL_SEC 默认 5，两次抽奖之间的等待秒数
+  IPDEEP_DRAW_INTERVAL_SEC 默认 15，两次抽奖之间的等待秒数（实际每次还会再随机多等 0-5 秒，间隔不固定，看着不像机器）
   HEADLESS                 默认 true
 """
 # ⚠️ 前置条件（2026-12-01 实测）：签到前必须先关注 IPDeep 微信服务号，
@@ -35,6 +38,7 @@ cron: 12 8 * * *
 import os
 import re
 import json
+import random
 import time
 import traceback
 import undetected_chromedriver as uc
@@ -63,9 +67,10 @@ headless = os.environ.get("HEADLESS", "true").lower() == "true"
 
 DRAW_ENABLED = os.environ.get("IPDEEP_DRAW_ENABLED", "true").lower() == "true"
 DRAW_AFTER_DAYS = int(os.environ.get("IPDEEP_DRAW_AFTER_DAYS", "5") or 5)
+DRAW_EVERY_DAYS = int(os.environ.get("IPDEEP_DRAW_EVERY_DAYS", "10") or 10)
 DRAW_MAX_PER_RUN = int(os.environ.get("IPDEEP_DRAW_MAX_PER_RUN", "20") or 20)
 DRAW_KEEP_POINTS = int(os.environ.get("IPDEEP_DRAW_KEEP_POINTS", "0") or 0)
-DRAW_INTERVAL_SEC = int(os.environ.get("IPDEEP_DRAW_INTERVAL_SEC", "5") or 5)
+DRAW_INTERVAL_SEC = int(os.environ.get("IPDEEP_DRAW_INTERVAL_SEC", "15") or 15)
 
 URL = "https://user.ipdeep.cn/lucky-wheel"
 
@@ -579,15 +584,18 @@ def extract_points(driver):
         text = driver.execute_script("return document.body.innerText;")
         m = re.search(r"我的总积分\s*(\d+)", text)
         if m:
-            TASK_STATUS["points"] = m.group(1)
+            # 2026-12-05 教训：这里原来返回的是字符串 "70"，do_draws 里
+            # points - DRAW_KEEP_POINTS 会报 TypeError，直接把整个脚本崩掉，
+            # 抽奖没抽成、通知也没发。必须转 int 再返回。
+            TASK_STATUS["points"] = int(m.group(1))
             print(f"💰 当前总积分: {m.group(1)} 分")
-            return m.group(1)
+            return int(m.group(1))
         # 备用：页面源码里找
         m2 = re.search(r"我的总积分[^0-9]{0,20}(\d+)", driver.page_source)
         if m2:
-            TASK_STATUS["points"] = m2.group(1)
+            TASK_STATUS["points"] = int(m2.group(1))
             print(f"💰 当前总积分(备用正则): {m2.group(1)} 分")
-            return m2.group(1)
+            return int(m2.group(1))
     except Exception as e:
         print(f"⚠️ 提取积分失败 (不影响签到): {str(e)}")
     return None
@@ -878,32 +886,89 @@ CLICK_DRAW_JS = """
 
 CLOSE_MODAL_JS = """
 () => {
-  // 先找弹窗里的关闭类按钮：知道了 / 确定 / 关闭 / 领取（不点“再抽一次”）
-  const btns = Array.from(document.querySelectorAll('button'));
-  const closeBtn = btns.find(x => ['知道了', '确定', '关闭', '领取'].some(t => (x.innerText || '').trim() === t));
-  if (closeBtn) { closeBtn.click(); return 'clicked_' + closeBtn.innerText.trim(); }
-  const x = document.querySelector('.ant-modal-close, .ant-modal-close-x, [aria-label="Close"]');
+  // 关中奖结果弹窗（Element Plus 的 el-overlay-message-box）。
+  // 2026-12-05 教训：第 1 次抽完只按了 ESC（esc_sent），弹窗的遮罩其实还在，
+  // 第 2/3 次原生 click() 被它挡住报 element click intercepted，虽然回退 JS
+  // 点击成功了，但日志里全是报错。所以关弹窗要按这个顺序多试几种：
+  // 知道了/确定类按钮（包含匹配，不只全等）-> 右上角 X -> 点遮罩 -> ESC。
+  // 注意：不点“再抽一次”，那是下一轮的入口，由循环控制。
+  const btns = Array.from(document.querySelectorAll(
+    '.el-overlay-message-box button, .el-message-box button, .el-dialog button, button'));
+  const closeBtn = btns.find(x => {
+    const t = (x.innerText || '').trim();
+    return t === '知道了' || t === '确定' || t === '关闭' || t === '领取' ||
+           t.includes('知道了') || t === '确认';
+  });
+  if (closeBtn) { closeBtn.click(); return 'clicked_' + (closeBtn.innerText || '').trim(); }
+  const x = document.querySelector('.el-message-box__headerbtn, .el-dialog__headerbtn, .ant-modal-close, [aria-label="Close"]');
   if (x) { x.click(); return 'clicked_x'; }
+  const mask = document.querySelector('.el-overlay-message-box, .el-overlay');
+  if (mask) { mask.dispatchEvent(new MouseEvent('click', {bubbles: true})); }
   document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true}));
   return 'esc_sent';
 }
 """
 
+# 结果弹窗是不是还盖在页面上（可见才算，隐藏的不算）
+CHECK_DIALOG_JS = """
+() => {
+  const d = document.querySelector('.el-overlay-message-box, .el-message-box, [role="dialog"]');
+  if (!d) return false;
+  const r = d.getBoundingClientRect();
+  const cs = getComputedStyle(d);
+  return r.width > 0 && r.height > 0 && cs.display !== 'none' && cs.visibility !== 'hidden';
+}
+"""
 
-def extract_prize_text(driver):
-    """从弹窗/页面里提取本次中奖文案，找不到就返回 None"""
-    try:
-        text = _body_text(driver)
-        for pat in [r"恭喜[^\n]{0,40}", r"获得[^\n]{0,40}(?:代金券|流量|GB)", r"中奖[^\n]{0,40}"]:
-            m = re.search(pat, text)
-            if m:
-                return m.group(0).strip()
-        for kw in ["3 美元代金券", "2 美元代金券", "1 美元代金券", "2GB", "1GB"]:
-            if kw in text:
-                return kw
-    except Exception as e:
-        print(f"⚠️ 提取中奖文案失败: {e}")
+
+def extract_prize_text(driver, wait_sec=5):
+    """从弹窗/页面里提取本次中奖文案，找不到就返回 None。
+    2026-12-05 教训：第 1 次的奖品被记成“中奖记录”——那只是页面上的一个
+    栏目名，正则 `中奖...` 把它当奖品抓了；而且转盘转完弹窗有个动画，
+    文案可能晚 1-2 秒才出现。所以改成轮询几秒等“恭喜获得”出现，
+    “中奖”后面必须跟奖品关键词（代金券/流量/GB）才算， bare 的“中奖记录”不要。
+    """
+    for _ in range(wait_sec):
+        try:
+            text = _body_text(driver)
+            for pat in [r"恭喜获得[^\n]{0,50}",
+                        r"恭喜[^\n]{0,40}(?:代金券|流量|GB)",
+                        r"获得[^\n]{0,40}(?:代金券|流量|GB)",
+                        r"中奖[^\n]{0,40}(?:代金券|流量|GB)"]:
+                m = re.search(pat, text)
+                if m:
+                    return m.group(0).strip()
+            for kw in ["3 美元代金券", "2 美元代金券", "1 美元代金券", "2GB", "1GB"]:
+                if kw in text:
+                    return kw
+        except Exception as e:
+            print(f"⚠️ 提取中奖文案失败: {e}")
+            return None
+        time.sleep(1)
     return None
+
+
+def close_result_dialog(driver):
+    """关中奖结果弹窗，并确认它真的消失了；关不掉就再试一次。
+    2026-12-05 教训：只按一次 ESC 没关掉，遮罩还盖着，下一次原生 click()
+    被挡住报 element click intercepted。所以关完要检查，还在就再关一次。
+    """
+    for attempt in (1, 2):
+        try:
+            res = driver.execute_script(f"return ({CLOSE_MODAL_JS})();")
+            print(f"   关闭弹窗（第{attempt}次）: {res}")
+        except Exception as e:
+            print(f"   关闭弹窗失败: {e}")
+            return
+        time.sleep(1.5)
+        try:
+            still = driver.execute_script(f"return ({CHECK_DIALOG_JS})();")
+        except Exception:
+            still = False
+        if not still:
+            return
+        print("   ⚠️ 弹窗还在，再关一次")
+    print("   ⚠️ 弹窗两次都没关掉，继续下一次（原生点击可能被挡住，会自动回退 JS 点击）")
 
 
 def do_draws(driver):
@@ -915,6 +980,15 @@ def do_draws(driver):
 
     days = extract_days(driver)
     points = extract_points(driver)
+    # 双保险：万一哪天页面文案变了导致 extract_points 返回了奇怪的东西，
+    # 这里转不成 int 就直接跳过抽奖，别让一次类型错误崩掉整个任务。
+    try:
+        points = int(points) if points is not None else None
+        days = int(days) if days is not None else None
+    except (TypeError, ValueError):
+        print(f"⚠️ 积分/天数不是数字（days={days!r}，points={points!r}），本次跳过抽奖")
+        TASK_STATUS["draw"] = "跳过（数据异常）"
+        return
     if days is None:
         print("⚠️ 读不到累计签到天数，本次跳过抽奖（只签到）")
         TASK_STATUS["draw"] = "跳过（天数未知）"
@@ -928,6 +1002,17 @@ def do_draws(driver):
         print(f"⏭️ 累计签到 {days} 天，未满 {DRAW_AFTER_DAYS} 天，本次只签到不抽奖"
               f"（还差 {DRAW_AFTER_DAYS - days} 天，当前 {points} 分）")
         TASK_STATUS["draw"] = f"未满{DRAW_AFTER_DAYS}天，跳过"
+        return
+
+    # 2026-12-05 改：抽奖改成每 10 天一次（第 10/20/30 天），不是每天都抽。
+    # 不到抽奖日只签到，积分继续攒着，到抽奖日一次抽完。
+    # 注意：如果某天签到失败导致正好跳过了 10 的倍数那天（比如从 9 天直接到 11 天），
+    # 那次抽奖就顺延到下一个倍数日（20 天），积分不会丢，只是晚几天抽。
+    if DRAW_EVERY_DAYS > 1 and days % DRAW_EVERY_DAYS != 0:
+        next_draw_day = ((days // DRAW_EVERY_DAYS) + 1) * DRAW_EVERY_DAYS
+        print(f"⏭️ 累计签到 {days} 天，本次不是抽奖日（每 {DRAW_EVERY_DAYS} 天抽一次，"
+              f"下次抽奖是第 {next_draw_day} 天，当前 {points} 分）")
+        TASK_STATUS["draw"] = f"非抽奖日，下次第{next_draw_day}天"
         return
 
     available = points - DRAW_KEEP_POINTS
@@ -991,13 +1076,13 @@ def do_draws(driver):
                 pass
         count += 1
 
-        # 关掉中奖弹窗，再抽下一次；关不掉也等几秒继续，别卡死
-        try:
-            close_result = driver.execute_script(f"return ({CLOSE_MODAL_JS})();")
-            print(f"   关闭弹窗：{close_result}")
-        except Exception as e:
-            print(f"   关闭弹窗失败（继续下一次）: {e}")
-        time.sleep(DRAW_INTERVAL_SEC)
+        # 关掉中奖弹窗（确认真的关掉了再抽下一次），关不掉也等几秒继续，别卡死
+        close_result_dialog(driver)
+        # 2026-12-05：3 次中奖记录只隔 13-14 秒，太规律、太像机器。
+        # 间隔从 5 秒加到 15 秒，实际每次再随机多等 0-5 秒，间隔不固定。
+        _gap = DRAW_INTERVAL_SEC + random.uniform(0, 5)
+        print(f"⏳ 间隔 {_gap:.1f} 秒后抽下一次...")
+        time.sleep(_gap)
 
     TASK_STATUS["draw_count"] = count
     extract_points(driver)
@@ -1012,7 +1097,9 @@ def do_draws(driver):
 if __name__ == "__main__":
     print("---------- IPDeep 签到+抽奖任务开始 ----------")
     print(f"抽奖配置：开启={DRAW_ENABLED}，满 {DRAW_AFTER_DAYS} 天才抽，"
-          f"单次最多 {DRAW_MAX_PER_RUN} 次，保留 {DRAW_KEEP_POINTS} 分")
+          f"每 {DRAW_EVERY_DAYS} 天抽一次（第 10/20/30 天），"
+          f"单次最多 {DRAW_MAX_PER_RUN} 次，保留 {DRAW_KEEP_POINTS} 分，"
+          f"抽奖间隔 {DRAW_INTERVAL_SEC} 秒（+随机 0-5 秒）")
     accounts = get_accounts()
     if not accounts:
         print("❌ 没找到任何账号：请在青龙里设 IPDEEP_COOKIE（账号1），"
@@ -1066,7 +1153,14 @@ if __name__ == "__main__":
             # 1. 每天先签到
             click_sign_button(driver)
             # 2. 累计天数满设置的天数后，再消耗积分抽奖（不到天数/积分不够会自动跳过）
-            do_draws(driver)
+            # 抽奖环节单独保护：抽奖出任何错都只记“抽奖异常”，不能像 2026-12-05
+            # 那次一样把整个脚本崩掉、导致汇总通知也发不出去。
+            try:
+                do_draws(driver)
+            except Exception as e:
+                print(f"⚠️ 抽奖环节出错（签到不受影响）: {e}")
+                traceback.print_exc()
+                TASK_STATUS["draw"] = "抽奖异常"
             print("👋 正在关闭浏览器，释放系统内存...")
             driver.quit()
         else:
