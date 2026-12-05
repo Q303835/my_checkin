@@ -3,7 +3,7 @@
 任务名称
 name: IPDeep签到+抽奖
 定时规则
-cron: 10 8 * * *
+cron: 5 8 * * *
 
 逻辑：
   1. 每天先点 lucky-wheel 页的“立即签到”（+10 积分，第 3/7/13/20/30 天有额外奖励）
@@ -464,6 +464,39 @@ def diagnose_api(driver, token):
         return ""
 
 
+def _chrome_version_main_win():
+    """Windows 上读本机 Chrome 的大版本号，让 uc 下载匹配的驱动。
+
+    背景（2026-12-05 用户本地报错）：uc 自己判断版本失败，下载了 158 的驱动，
+    但本机 Chrome 是 145，启动时报
+    "This version of ChromeDriver only supports Chrome version 158 /
+     Current browser version is 145.0.7632.160"。
+    读注册表 HKCU/HKLM 下 Google Chrome 的 BLBeacon 项的 version 字段一般都能拿到；
+    读不到返回 None，让 uc 自己判断；环境变量 CHROME_VERSION_MAIN 可强制指定。
+    """
+    env = os.environ.get("CHROME_VERSION_MAIN", "").strip()
+    if env.isdigit():
+        return int(env)
+    try:
+        import winreg
+        for root, sub in (
+            (winreg.HKEY_CURRENT_USER, r"Software\Google\Chrome\BLBeacon"),
+            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Google\Chrome\BLBeacon"),
+            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Google\Chrome\BLBeacon"),
+        ):
+            try:
+                with winreg.OpenKey(root, sub) as key:
+                    version, _ = winreg.QueryValueEx(key, "version")
+                    major = int(str(version).split(".")[0])
+                    print(f"🔍 本机 Chrome 大版本: {major}")
+                    return major
+            except OSError:
+                continue
+    except Exception as e:
+        print(f"⚠️ 读取本机 Chrome 版本失败（将由 uc 自动判断）: {e}")
+    return None
+
+
 def setup_driver_and_cookies():
     """
     初始化无头浏览器并注入 Cookie
@@ -491,22 +524,39 @@ def setup_driver_and_cookies():
             options.add_argument('--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36')
 
         print("🚀 正在启动 Chrome...")
-        # 青龙容器里一般有 /usr/bin/chromedriver 和 chromium-browser；但容器
-        # 重建/更新后手动装的东西会丢（2026-12-05 09:40 那次就是驱动没了，
-        # uc 的 patcher 在 open('/usr/bin/chromedriver') 那步直接报
-        # FileNotFoundError，整个任务起不来）。先检查路径在不在，不在就改走
-        # uc 自动下载驱动；如果连 chromium-browser 也没了，就得在容器里重装
-        # chromium（依赖管理里加 Linux 依赖 chromium、chromium-chromedriver）。
-        import os
-        if os.path.exists('/usr/bin/chromedriver') and os.path.exists('/usr/bin/chromium-browser'):
-            driver = uc.Chrome(
-                options=options,
-                driver_executable_path='/usr/bin/chromedriver',
-                browser_executable_path='/usr/bin/chromium-browser'
-            )
+        # Windows 本地测试（VSCode 里跑）：不写死 /usr/bin/chromedriver 和
+        # chromium-browser，那两个路径只在青龙容器里才有。Windows 上让
+        # undetected_chromedriver 自动找本机 Chrome 并下载匹配的驱动。
+        # 青龙容器里还是走原来的两个路径，行为不变。
+        import sys
+        if sys.platform.startswith('win'):
+            # Windows 上 undetected_chromedriver 的老毛病：我们手动 driver.quit()
+            # 之后，解释器退出时 Chrome.__del__ 又会再调一次 quit()，句柄已失效，
+            # 报 OSError: [WinError 6] 句柄无效（无害，但刷屏）。既然下面手动 quit，
+            # 直接把析构换成空操作，退出时不再重复清理。
+            uc.Chrome.__del__ = lambda self: None
+            # 按本机 Chrome 大版本下载驱动，不让 uc 自己猜（它猜错过：下了 158 的
+            # 驱动，本机 Chrome 却是 145，启动直接失败）。升级 Chrome 到最新版后，
+            # 这里读到的就是新版本，驱动也会跟着换，不用改代码。
+            driver = uc.Chrome(options=options,
+                               version_main=_chrome_version_main_win())
         else:
-            print("⚠️ /usr/bin/chromedriver 或 chromium-browser 不存在，改用 uc 自动下载驱动")
-            driver = uc.Chrome(options=options)
+            # 青龙容器里一般有 /usr/bin/chromedriver 和 chromium-browser；但容器
+            # 重建/更新后手动装的东西会丢（2026-12-05 09:40 那次就是驱动没了，
+            # uc 的 patcher 在 open('/usr/bin/chromedriver') 那步直接报
+            # FileNotFoundError，整个任务起不来）。先检查路径在不在，不在就改走
+            # uc 自动下载驱动，和 Windows 一样；如果连 chromium-browser 也没了，
+            # 自动下载也起不来，就得在容器里重装 chromium（见下面的报错提示）。
+            import os
+            if os.path.exists('/usr/bin/chromedriver') and os.path.exists('/usr/bin/chromium-browser'):
+                driver = uc.Chrome(
+                    options=options,
+                    driver_executable_path='/usr/bin/chromedriver',
+                    browser_executable_path='/usr/bin/chromium-browser'
+                )
+            else:
+                print("⚠️ /usr/bin/chromedriver 或 chromium-browser 不存在，改用 uc 自动下载驱动")
+                driver = uc.Chrome(options=options)
 
         if headless:
             driver.execute_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
@@ -1164,7 +1214,10 @@ if __name__ == "__main__":
                 traceback.print_exc()
                 TASK_STATUS["draw"] = "抽奖异常"
             print("👋 正在关闭浏览器，释放系统内存...")
-            driver.quit()
+            try:
+                driver.quit()
+            except Exception as e:
+                print(f"⚠️ 关闭浏览器时出错（不影响签到/抽奖结果）: {e}")
         else:
             print(f"❌ 账号 {label} 浏览器初始化失败")
             TASK_STATUS["sign"] = "签到异常"
