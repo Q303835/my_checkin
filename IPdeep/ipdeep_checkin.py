@@ -50,8 +50,8 @@ except ImportError:
     pass  # 兼容青龙面板，如果没装这个库就默默跳过
 
 # 环境变量获取
-# IPDEEP_COOKIE: 在已登录的 Chrome 里按 F12 -> Application -> Cookies
-# -> user.ipdeep.cn，把所有 Cookie 复制成一行，用 ; 分隔
+# IPDEEP_COOKIE: 在 https://user.ipdeep.cn/lucky-wheel 登录的 Chrome 里按 F12 -> 网络 ->lucky-wheel -> Cookies
+# 
 # 也可以在控制台执行 document.cookie 复制
 cookie_env = os.environ.get("IPDEEP_COOKIE") or os.environ.get("COOKIE")
 # 也可以直接只填 JWT 本身，不用整段 Cookie：
