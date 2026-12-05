@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 任务名称
-name: V2EX每日签到
+name: WPS签到
 定时规则
 cron: 55 7 * * *
 """
